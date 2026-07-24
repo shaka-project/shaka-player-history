@@ -44,16 +44,28 @@ def main():
   j.add_disjunction()
   j.add_match(UNIT=UNIT_NAME)
 
-  # Seek to |number| before the end, with respect to our filters.  This happens
-  # iteratively so we can run our filters on each entry.
-  j.seek_tail()
-  seeked = 0
-  while seeked <= args.number:
-    raw_log = j.get_previous()
-    if parse_log(raw_log) is not None:
-      seeked += 1
+  # Tracks the instantaneous encoder speed across successive log entries.
+  tracker = InstantSpeedTracker()
 
-  flush_logs(j)
+  if args.number == 0:
+    # Show everything: start at the very beginning of the journal.
+    j.seek_head()
+  else:
+    # Seek to |number| before the end, with respect to our filters.  This
+    # happens iteratively so we can run our filters on each entry.
+    j.seek_tail()
+    seeked = 0
+    while seeked <= args.number:
+      raw_log = j.get_previous()
+      if not raw_log:
+        # We've reached the start of the journal; there are fewer than
+        # |number| matching entries.  Without this, get_previous() keeps
+        # returning an empty entry forever and the loop never ends.
+        break
+      if parse_log(raw_log) is not None:
+        seeked += 1
+
+  flush_logs(j, tracker)
 
   # If we're following, we use select.poll to wait for new events.
   if args.follow:
@@ -63,15 +75,19 @@ def main():
     try:
       while True:
         p.poll()
-        flush_logs(j)
+        flush_logs(j, tracker)
     except KeyboardInterrupt:
       pass
 
 
-def flush_logs(j):
+def flush_logs(j, tracker):
   for raw_log in j:
     log = parse_log(raw_log)
     if log:
+      # Compute the instantaneous speed from consecutive progress entries and
+      # drop the raw media time, which was only needed for that calculation.
+      if 'TIME' in log:
+        log['INSTANT'] = tracker.update(log['TS'], log.pop('TIME'))
       log['TS'] = format_timestamp(log['TS'])
       print(log)
 
@@ -114,8 +130,23 @@ def parse_unit_log(log):
   match_configs = re.search(r'Configs: (.*)', message)
 
   if match_speed:
-    speed = float(match_speed.group(1))
-    parsed['SPEED'] = speed
+    # This is ffmpeg's own speed field: a lifetime average of output produced
+    # over wall clock elapsed since ffmpeg started.  It should sit at 1.0 for a
+    # healthy live stream and can only drift slowly, so it hides brief stalls.
+    parsed['SPEED'] = float(match_speed.group(1))
+
+    # The output media position from the same progress line, in seconds.  We
+    # difference this against the wall clock to derive an instantaneous speed
+    # that reacts immediately to a stall.  Hours are unbounded (e.g. 631:12:31)
+    # and can briefly be negative right after ffmpeg starts.
+    match_time = re.search(
+        r'time=\s*(-?)(\d+):(\d\d):(\d\d(?:\.\d+)?)', message)
+    if match_time:
+      sign = -1 if match_time.group(1) else 1
+      hours = int(match_time.group(2))
+      minutes = int(match_time.group(3))
+      seconds = float(match_time.group(4))
+      parsed['TIME'] = sign * (hours * 3600 + minutes * 60 + seconds)
   elif match_configs:
     parsed['CONFIGS'] = json.loads(match_configs.group(1))
   elif 'Fast-forward' in message:
@@ -128,6 +159,43 @@ def parse_unit_log(log):
     return None
 
   return parsed
+
+
+class InstantSpeedTracker(object):
+  """Derives an instantaneous encoder speed from successive progress entries.
+
+  ffmpeg's own speed field is a lifetime average, so once output stalls it
+  decays only gradually and a total outage looks like a gentle decline.  By
+  differencing the output media time against the journal wall clock between
+  consecutive entries, we get a speed that drops to ~0 the moment output stops.
+  """
+
+  def __init__(self):
+    # The wall clock timestamp and output media time of the previous entry.
+    self._prev_ts = None
+    self._prev_time = None
+
+  def update(self, ts, media_time):
+    """Record one progress entry and return the instantaneous speed, or None.
+
+    Returns None when there's no usable previous entry to compare against: the
+    first entry we see, or right after a restart, where the media time resets
+    and the delta would be negative.
+    """
+    instant = None
+
+    if self._prev_ts is not None:
+      wall_delta = (ts - self._prev_ts).total_seconds()
+      media_delta = media_time - self._prev_time
+      # A negative media delta means ffmpeg restarted and reset its clock; a
+      # non-positive wall delta means two entries share a timestamp.  Neither
+      # yields a meaningful rate.
+      if wall_delta > 0 and media_delta >= 0:
+        instant = round(media_delta / wall_delta, 3)
+
+    self._prev_ts = ts
+    self._prev_time = media_time
+    return instant
 
 
 if __name__ == '__main__':
