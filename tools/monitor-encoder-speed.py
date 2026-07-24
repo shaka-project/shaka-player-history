@@ -19,6 +19,7 @@
 """Monitor shaka-player-history encoder speed and other events."""
 
 import argparse
+import collections
 import json
 import re
 import select
@@ -26,6 +27,23 @@ import systemd.journal
 
 
 UNIT_NAME = 'shaka-player-history.service'
+
+# Number of recent progress entries to measure the instantaneous speed over.
+# A single step is unreliable: progress lines can reach journald in bursts,
+# where several updates spanning many seconds of media land within a fraction
+# of a wall-clock second.  A one-step rate then divides a large media delta by a
+# tiny wall delta and explodes into the hundreds.  Measuring across the ends of
+# a small window spans a wide enough wall-clock interval that such bursts wash
+# out.
+INSTANT_WINDOW = 5
+
+# Minimum wall-clock span, in seconds, the window must cover before we trust a
+# rate from it.  A window whose entries all landed within a fraction of a second
+# is a burst longer than INSTANT_WINDOW (see above); its endpoints are as
+# compressed as any single step, so it would spike just the same.  Below this
+# floor we report no reading rather than a wild one.  Real progress entries here
+# are seconds to minutes apart, so a healthy window clears this easily.
+INSTANT_MIN_WALL_SPAN = 1.0
 
 
 def main():
@@ -162,40 +180,49 @@ def parse_unit_log(log):
 
 
 class InstantSpeedTracker(object):
-  """Derives an instantaneous encoder speed from successive progress entries.
+  """Derives a near-instantaneous encoder speed from progress entries.
 
   ffmpeg's own speed field is a lifetime average, so once output stalls it
-  decays only gradually and a total outage looks like a gentle decline.  By
-  differencing the output media time against the journal wall clock between
-  consecutive entries, we get a speed that drops to ~0 the moment output stops.
+  decays only gradually and a total outage looks like a gentle decline.  We
+  instead measure output media time produced per unit of journal wall clock
+  over a small sliding window of recent entries.  This reacts within a few
+  entries of a stall, drops to ~0 when output stops, and is robust to bursty
+  journald delivery in a way a single-step rate is not (see INSTANT_WINDOW).
   """
 
   def __init__(self):
-    # The wall clock timestamp and output media time of the previous entry.
-    self._prev_ts = None
-    self._prev_time = None
+    # Recent (wall_ts, media_time) samples, oldest first, capped at
+    # INSTANT_WINDOW entries by the deque itself.
+    self._samples = collections.deque(maxlen=INSTANT_WINDOW)
 
   def update(self, ts, media_time):
-    """Record one progress entry and return the instantaneous speed, or None.
+    """Record one progress entry and return the windowed speed, or None.
 
-    Returns None when there's no usable previous entry to compare against: the
-    first entry we see, or right after a restart, where the media time resets
-    and the delta would be negative.
+    Returns None when there's no usable window yet: the first entry after
+    startup or after a restart, where we have only a single sample to compare.
     """
-    instant = None
+    # A media time that jumps backwards means ffmpeg restarted and reset its
+    # clock.  The samples still in the window are from the previous run, so
+    # measuring across them would be meaningless; start the window over.
+    if self._samples and media_time < self._samples[-1][1]:
+      self._samples.clear()
 
-    if self._prev_ts is not None:
-      wall_delta = (ts - self._prev_ts).total_seconds()
-      media_delta = media_time - self._prev_time
-      # A negative media delta means ffmpeg restarted and reset its clock; a
-      # non-positive wall delta means two entries share a timestamp.  Neither
-      # yields a meaningful rate.
-      if wall_delta > 0 and media_delta >= 0:
-        instant = round(media_delta / wall_delta, 3)
+    self._samples.append((ts, media_time))
 
-    self._prev_ts = ts
-    self._prev_time = media_time
-    return instant
+    # Need at least two samples to measure a rate at all.
+    if len(self._samples) < 2:
+      return None
+
+    old_ts, old_time = self._samples[0]
+    wall_delta = (ts - old_ts).total_seconds()
+    media_delta = media_time - old_time
+
+    # The window collapsed into a burst: too little wall clock elapsed across it
+    # to divide by.  No meaningful rate, so don't report a wild one.
+    if wall_delta < INSTANT_MIN_WALL_SPAN:
+      return None
+
+    return round(media_delta / wall_delta, 3)
 
 
 if __name__ == '__main__':
